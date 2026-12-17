@@ -7,6 +7,7 @@
 #include <QScopedPointer>
 #include <QRemoteObjectNode>
 #include <QTimer>
+#include <QElapsedTimer>
 
 #include "core/protocols/vpnProtocol.h"
 #include "core/utils/errorCodes.h"
@@ -93,6 +94,19 @@ private:
    Vpn::ConnectionState m_connectionState;
 
    void createProtocolConnections();
+
+   // Reconnect after sleep/network change. The first attempt often starts
+   // before the new network is up (e.g. right after resume, before Wi-Fi has
+   // associated) and fails in the daemon. Its "disconnected" reply is ignored
+   // while Reconnecting, so without retries the app stays in Reconnecting with
+   // a half-configured tunnel until the user reconnects by hand.
+   QTimer m_reconnectRetryTimer;
+   QElapsedTimer m_lastReconnectAttempt;
+   int m_reconnectAttempts = 0;
+   bool m_reconnectInProgress = false;
+
+   void startReconnectAttempt();
+   void stopReconnectRetries();
 
    void appendSplitTunnelingConfig();
    void appendKillSwitchConfig();

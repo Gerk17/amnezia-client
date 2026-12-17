@@ -41,8 +41,17 @@ VpnConnection::VpnConnection(SecureServersRepository* serversRepository, SecureA
       m_serversRepository(serversRepository),
       m_appSettingsRepository(appSettingsRepository),
       m_checkTimer(this),
-      m_connectionState(Vpn::ConnectionState::Disconnected)
+      m_connectionState(Vpn::ConnectionState::Disconnected),
+      m_reconnectRetryTimer(this)
 {
+    m_reconnectRetryTimer.setSingleShot(true);
+    connect(&m_reconnectRetryTimer, &QTimer::timeout, this, [this]() {
+        if (!m_reconnectInProgress || m_connectionState != Vpn::ConnectionState::Reconnecting)
+            return;
+        qWarning() << "Reconnect attempt" << m_reconnectAttempts << "did not complete, retrying";
+        startReconnectAttempt();
+    });
+
 #if defined(Q_OS_IOS) || defined(MACOS_NE)
     m_checkTimer.setInterval(1000);
     connect(IosController::Instance(), &IosController::connectionStateChanged, this, &VpnConnection::setConnectionState);
@@ -385,8 +394,12 @@ void VpnConnection::createProtocolConnections()
 
 #ifdef AMNEZIA_DESKTOP
     IpcClient::withInterface([this](QSharedPointer<IpcInterfaceReplica> rep) {
-        connect(rep.data(), &IpcInterfaceReplica::networkChanged, this, &VpnConnection::reconnectToVpn, Qt::QueuedConnection);
-        connect(rep.data(), &IpcInterfaceReplica::wakeup, this, &VpnConnection::reconnectToVpn, Qt::QueuedConnection);
+        // UniqueConnection: this runs on every connect; without it each
+        // network event triggered one reconnectToVpn() per past connection.
+        connect(rep.data(), &IpcInterfaceReplica::networkChanged, this, &VpnConnection::reconnectToVpn,
+                static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::UniqueConnection));
+        connect(rep.data(), &IpcInterfaceReplica::wakeup, this, &VpnConnection::reconnectToVpn,
+                static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::UniqueConnection));
     });
 #endif
 }
@@ -558,25 +571,71 @@ void VpnConnection::reconnectToVpn() {
     if (m_vpnProtocol.isNull())
         return;
 
-    if (m_connectionState != Vpn::ConnectionState::Connected) {
-        qWarning() << QString("Reconnect triggered on %1 during inappropriate state: %2; ignoring slot")
+    const bool ownReconnectPending =
+            m_reconnectInProgress && m_connectionState == Vpn::ConnectionState::Reconnecting;
+
+    if (m_connectionState != Vpn::ConnectionState::Connected && !ownReconnectPending) {
+        qWarning() << QString("Reconnect triggered during inappropriate state: %1; ignoring slot")
                               .arg(QMetaEnum::fromType<Vpn::ConnectionState>().valueToKey(m_connectionState));
+        return;
+    }
+
+    if (ownReconnectPending) {
+        // A new network event while the previous attempt has not completed:
+        // the network it was started on is most likely gone, so start over now
+        // instead of waiting for the retry timer. Debounced, because resume
+        // emits wakeup and networkChanged almost at once.
+        if (m_lastReconnectAttempt.isValid() && m_lastReconnectAttempt.elapsed() < 2000) {
+            qDebug() << "Reconnect triggered again too soon after the previous attempt; ignoring";
+            return;
+        }
+        qDebug() << "Network changed while reconnecting. Restarting the reconnect attempt";
+        startReconnectAttempt();
         return;
     }
 
     qDebug() << "Reconnect triggered. Reconnecting to the server";
 
+    m_reconnectInProgress = true;
+    m_reconnectAttempts = 0;
     setConnectionState(Vpn::ConnectionState::Reconnecting);
+    startReconnectAttempt();
+}
+
+void VpnConnection::startReconnectAttempt()
+{
+    if (m_vpnProtocol.isNull()) {
+        stopReconnectRetries();
+        return;
+    }
+
+    ++m_reconnectAttempts;
+    m_lastReconnectAttempt.start();
+    // Quick retries while the network is coming up, then back off but never
+    // give up: the user asked to be connected.
+    m_reconnectRetryTimer.start(m_reconnectAttempts <= 5 ? 8000 : 30000);
+
+    qDebug() << "Reconnect attempt" << m_reconnectAttempts;
 
     m_vpnProtocol->stop();
     if (ErrorCode err = m_vpnProtocol->start(); err != ErrorCode::NoError) {
+        stopReconnectRetries();
         setConnectionState(Vpn::ConnectionState::Error);
         emit vpnProtocolError(err);
     }
 }
 
+void VpnConnection::stopReconnectRetries()
+{
+    m_reconnectInProgress = false;
+    m_reconnectAttempts = 0;
+    m_reconnectRetryTimer.stop();
+}
+
 void VpnConnection::disconnectFromVpn()
 {
+    stopReconnectRetries();
+
 #if defined(Q_OS_IOS) || defined(MACOS_NE)
     // iOS/macOS NE use IosController directly; m_vpnProtocol is not set there.
     IosController::Instance()->disconnectVpn();
@@ -612,6 +671,13 @@ void VpnConnection::disconnectFromVpn()
 }
 
 void VpnConnection::setConnectionState(Vpn::ConnectionState state) {
+    if (m_reconnectInProgress && state != Vpn::ConnectionState::Reconnecting
+        && state != Vpn::ConnectionState::Disconnected) {
+        if (state == Vpn::ConnectionState::Connected)
+            qDebug() << "Reconnected after" << m_reconnectAttempts << "attempt(s)";
+        stopReconnectRetries();
+    }
+
     onConnectionStateChanged(state);
 
     if (state == Vpn::Disconnected && m_connectionState == Vpn::Reconnecting)
